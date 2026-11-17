@@ -7,6 +7,7 @@ from typing import Any, Optional
 import aiosqlite
 
 from . import config
+from .redact import mask_text
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS builds (
@@ -93,7 +94,10 @@ class Database:
         depends_on: list[str],
         timeout_seconds: float,
         log_path: str,
+        secret: Optional[str] = None,
     ) -> None:
+        # 纵深防御：即便调用方误把密钥写进 command，落库前也先遮盖
+        command = mask_text(command, secret) or command
         await self.execute(
             """
             INSERT INTO steps

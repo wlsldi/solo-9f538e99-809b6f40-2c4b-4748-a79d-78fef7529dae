@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Annotated, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from . import config
 
@@ -40,8 +40,29 @@ class StepIn(BaseModel):
 
 
 class BuildCreate(BaseModel):
+    # 校验错误里不回显输入值，避免把密钥带进 422 响应
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     name: Annotated[str, Field(min_length=1, max_length=128)]
     steps: Annotated[list[StepIn], Field(min_length=1, max_length=config.MAX_STEPS)]
+    # 仅本次构建使用的私有依赖令牌：只存在于内存，绝不落库、不回显
+    secret: Optional[
+        Annotated[
+            SecretStr,
+            Field(min_length=config.SECRET_MIN_LENGTH, max_length=config.SECRET_MAX_LENGTH),
+        ]
+    ] = None
+
+    @field_validator("secret")
+    @classmethod
+    def _printable_ascii(cls, v: Optional[SecretStr]) -> Optional[SecretStr]:
+        if v is None:
+            return v
+        raw = v.get_secret_value()
+        # 8～128 个可打印 ASCII 字符（0x20-0x7E）：不含控制字符，跨语言与终端安全
+        if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in raw):
+            raise ValueError("密钥必须是 8～128 个可打印 ASCII 字符")
+        return v
 
 
 class StepOut(BaseModel):

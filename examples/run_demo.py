@@ -15,7 +15,12 @@ from pathlib import Path
 import httpx
 
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
-EXAMPLES = ["success_build.json", "failure_build.json", "slow_child_build.json"]
+EXAMPLES = [
+    "success_build.json",
+    "failure_build.json",
+    "slow_child_build.json",
+    "secret_build.json",
+]
 
 
 def main(base_url: str) -> int:

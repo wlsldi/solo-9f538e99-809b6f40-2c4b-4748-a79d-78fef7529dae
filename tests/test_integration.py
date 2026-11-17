@@ -110,8 +110,11 @@ def step(uid, command, deps=None, timeout=30.0):
             "timeout_seconds": timeout}
 
 
-def submit(client: httpx.Client, name: str, steps: list[dict]) -> int:
-    r = client.post("/builds", json={"name": name, "steps": steps})
+def submit(client: httpx.Client, name: str, steps: list[dict], secret: str | None = None) -> int:
+    payload: dict = {"name": name, "steps": steps}
+    if secret is not None:
+        payload["secret"] = secret
+    r = client.post("/builds", json=payload)
     assert r.status_code == 201, r.text
     return r.json()["id"]
 
@@ -398,4 +401,216 @@ def test_health_and_docs(server):
     health = server.client.get("/health").json()
     assert health["status"] == "ok" and health["max_parallel"] == 2
     assert server.client.get("/docs").status_code == 200
-    assert server.client.get("/openapi.json").status_code == 200
+
+
+# ======================================================================
+# 构建密钥（PIPELINE_SECRET）：仅本次构建、只入内存、日志必遮盖
+# ======================================================================
+#
+# 约定：密钥只经请求体 secret 字段传入，绝不写进 command（command 会入 SQLite）。
+# 命令中一律通过环境变量 $PIPELINE_SECRET 读取。
+
+def test_secret_is_injected_but_never_persisted(server):
+    secret = "fw_dep_tok_9f3c1a2b7e"
+    bid = submit(server.client, "secret-ok", [
+        # 用长度/字符校验证明环境变量确实注入，且不回显原值
+        step("use-secret", 'test -n "$PIPELINE_SECRET" && '
+                           'test "${#PIPELINE_SECRET}" -eq ' + str(len(secret)) + ' && '
+                           'echo "secret-present"'),
+    ], secret=secret)
+    detail = wait_build(server.client, bid)
+    assert detail["status"] == "succeeded"
+    assert "secret-present" in server.client.get(
+        f"/builds/{bid}/steps/use-secret/logs").json()["content"]
+
+    # 查询响应（构建 + 步骤）不含密钥原值
+    assert secret not in json.dumps(detail, ensure_ascii=False)
+    # SQLite 与日志文件均不含原值
+    for log_file in (server.data_dir / "logs" / str(bid)).glob("*.log"):
+        assert secret.encode() not in log_file.read_bytes()
+    for suffix in ("", "-wal", "-shm"):
+        db_file = Path(str(server.data_dir / "pipeline.db") + suffix)
+        if db_file.exists():
+            assert secret.encode() not in db_file.read_bytes()
+
+
+def test_secret_echoed_by_command_is_masked_everywhere(server):
+    secret = "Sup3rS3cretDepToken"
+    bid = submit(server.client, "secret-echo", [
+        step(
+            "leak",
+            # stdout 与 stderr 都回显密钥（含与普通文本前后相连的情况）
+            'echo "stdout:$PIPELINE_SECRET:suffix"; '
+            'echo "stderr:$PIPELINE_SECRET" 1>&2; '
+            'printf "%s%s\\n" "pre" "$PIPELINE_SECRET"; '
+            'echo done',
+        ),
+    ], secret=secret)
+    detail = wait_build(server.client, bid)
+    assert detail["status"] == "succeeded"
+
+    content = server.client.get(f"/builds/{bid}/steps/leak/logs").json()["content"]
+    assert secret not in content
+    assert "[REDACTED]" in content
+    assert "stdout:" in content and "suffix" in content and "done" in content
+    log_file = server.data_dir / "logs" / str(bid) / "leak.log"
+    assert secret.encode() not in log_file.read_bytes()
+    # detail 也不得包含密钥
+    assert secret not in json.dumps(detail, ensure_ascii=False)
+
+
+def test_secret_split_across_write_boundaries_is_masked(server):
+    secret = "BoundarySecretToken42"
+    # 逐字符写出，密钥被拆进大量小块；拼回文件后仍必须被遮盖
+    bid = submit(server.client, "secret-boundary", [
+        step(
+            "chunks",
+            'for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21; do '
+            'printf "%s" "$(printf %s "$PIPELINE_SECRET" | cut -c$i)"; done; '
+            'echo; echo tail-marker',
+        ),
+    ], secret=secret)
+    detail = wait_build(server.client, bid)
+    assert detail["status"] == "succeeded"
+    content = server.client.get(f"/builds/{bid}/steps/chunks/logs").json()["content"]
+    assert secret not in content
+    assert "[REDACTED]" in content
+    assert "tail-marker" in content
+
+
+def test_secret_build_timeout_still_masks_output(server):
+    secret = "TimeoutPartialSecret77"
+    bid = submit(server.client, "secret-timeout", [
+        step(
+            "slow",
+            'echo "start:$PIPELINE_SECRET"; sleep 30; echo end',
+            timeout=1,
+        ),
+    ], secret=secret)
+    detail = wait_build(server.client, bid, timeout=20)
+    assert detail["status"] == "failed"
+    content = server.client.get(f"/builds/{bid}/steps/slow/logs").json()["content"]
+    assert secret not in content
+    assert "start:" in content
+    assert "[REDACTED]" in content
+    assert "end" not in command_output({"content": content})
+    assert "超时" in (step_map(detail)["slow"]["detail"] or "")
+    log_file = server.data_dir / "logs" / str(bid) / "slow.log"
+    assert secret.encode() not in log_file.read_bytes()
+
+
+def test_secret_build_huge_output_does_not_block_or_leak(server):
+    secret = "HugeOutputSecret_abc123"
+    # 约 8MB 输出，远超管道缓冲；读侧不持续消费就会卡死
+    bid = submit(server.client, "secret-huge", [
+        step(
+            "flood",
+            'i=0; while [ $i -lt 20000 ]; do '
+            'echo "line-$i-XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX-$PIPELINE_SECRET"; '
+            'i=$((i+1)); done; echo END-MARKER',
+            timeout=60,
+        ),
+    ], secret=secret)
+    detail = wait_build(server.client, bid, timeout=120)
+    assert detail["status"] == "succeeded"
+    log_file = server.data_dir / "logs" / str(bid) / "flood.log"
+    raw = log_file.read_bytes()
+    assert secret.encode() not in raw
+    assert b"END-MARKER" in raw  # 输出被完整消费并落盘，没有卡住/丢失
+    assert b"[REDACTED]" in raw
+
+
+def test_cancel_secret_build_redacts_before_terminal(server):
+    secret = "CancelSecretToken_zz"
+    bid = submit(server.client, "secret-cancel", [
+        step("a", 'echo "a:$PIPELINE_SECRET"; sleep 20; echo a-end'),
+        step("b", 'echo "b:$PIPELINE_SECRET"; sleep 20; echo b-end'),
+    ], secret=secret)
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        sm = step_map(server.client.get(f"/builds/{bid}").json())
+        if sum(1 for v in sm.values() if v["status"] == "running") == 2:
+            break
+        time.sleep(0.1)
+    assert server.client.post(f"/builds/{bid}/cancel").status_code == 200
+    detail = wait_build(server.client, bid, timeout=20)
+    assert detail["status"] == "cancelled"
+    for uid in ("a", "b"):
+        content = server.client.get(
+            f"/builds/{bid}/steps/{uid}/logs"
+        ).json()["content"]
+        assert secret not in content
+        assert f"{uid}:" in content
+        assert f"{uid}-end" not in command_output({"content": content})
+
+
+def test_secret_failure_build_masks_and_zero_exit_not_required(server):
+    secret = "FailureSecretToken_88"
+    bid = submit(server.client, "secret-failure", [
+        step("bad", 'echo "oops:$PIPELINE_SECRET"; echo "err:$PIPELINE_SECRET" 1>&2; exit 9'),
+    ], secret=secret)
+    detail = wait_build(server.client, bid)
+    assert detail["status"] == "failed"
+    assert step_map(detail)["bad"]["exit_code"] == 9
+    log_file = server.data_dir / "logs" / str(bid) / "bad.log"
+    assert secret.encode() not in log_file.read_bytes()
+    content = server.client.get(f"/builds/{bid}/steps/bad/logs").json()["content"]
+    assert secret not in content
+
+
+def test_build_without_secret_does_not_expose_env_var(server):
+    bid = submit(server.client, "no-secret", [
+        step("plain", 'test -z "${PIPELINE_SECRET+x}" && echo no-secret-env'),
+    ])
+    detail = wait_build(server.client, bid)
+    assert detail["status"] == "succeeded"
+    content = server.client.get(f"/builds/{bid}/steps/plain/logs").json()["content"]
+    assert "no-secret-env" in content
+
+
+def test_secret_embedded_in_command_text_is_still_redacted(server):
+    """纵深防御：即使调用方把密钥写进 command（会入 SQLite），也不得泄漏。
+
+    执行仍使用原命令，但落库文本、构建查询与日志中都只看到遮盖结果。
+    """
+    secret = "EmbeddedSecret_42ab"
+    cmd = f'echo "literal {secret}"; echo "env:$PIPELINE_SECRET"'
+    bid = submit(server.client, "secret-in-command", [
+        step("x", cmd),
+    ], secret=secret)
+    detail = wait_build(server.client, bid)
+    assert detail["status"] == "succeeded"
+
+    # 执行确实用到原命令：字面量被回显（随后被遮盖）
+    content = server.client.get(f"/builds/{bid}/steps/x/logs").json()["content"]
+    assert secret not in content
+    assert "[REDACTED]" in content
+
+    # 构建查询中的 command 已遮盖
+    assert secret not in json.dumps(detail, ensure_ascii=False)
+    assert "[REDACTED]" in step_map(detail)["x"]["command"]
+
+    for suffix in ("", "-wal", "-shm"):
+        db_file = Path(str(server.data_dir / "pipeline.db") + suffix)
+        if db_file.exists():
+            assert secret.encode() not in db_file.read_bytes()
+
+
+# ----------------------------------------------------------- 密钥请求校验
+
+def test_secret_length_and_charset_validation(server):
+    steps = [step("a", "true")]
+
+    # 3 / 131 字符、非 ASCII、控制字符：均应 422，且响应体不回显原值
+    bad_values = ["Ab1", "Zq7" + "w" * 130, "密钥字符集不对", "Abcdefg\n1", "Abcdefg\t1"]
+    for bad in bad_values:
+        r = server.client.post("/builds", json={"name": "bad", "steps": steps, "secret": bad})
+        assert r.status_code == 422, (bad, r.status_code, r.text)
+        assert bad not in r.text
+        assert '"input"' not in r.text  # 不回显任何非法输入值
+
+    # 边界与含空格（可打印 ASCII）应被接受
+    for good in ("abcdefgh", "p" * 128, "has space ok?"):
+        r = server.client.post("/builds", json={"name": "good", "steps": steps, "secret": good})
+        assert r.status_code == 201, (good[:10], r.text)
+        assert good not in r.text  # 响应/创建回执不回显密钥

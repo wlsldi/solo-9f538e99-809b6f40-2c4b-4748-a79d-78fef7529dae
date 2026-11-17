@@ -2,6 +2,7 @@
 
 FastAPI + SQLite 实现的 DAG 构建流水线：接收至多 12 步的 JSON DAG，在挂载工作目录中
 执行真实 shell 命令，全局最多 2 步并行，带依赖调度、取消、超时、进程组清理和重启恢复。
+支持提交仅本次构建使用的私有依赖令牌（`PIPELINE_SECRET`），不落库且日志落盘前遮盖。
 
 ## 功能与语义对照
 
@@ -21,6 +22,10 @@ FastAPI + SQLite 实现的 DAG 构建流水线：接收至多 12 步的 JSON DAG
 | 未跑步骤不再启动、不误杀后来构建 | 恢复不恢复调度；身份不符（PID 复用）的进程绝不触碰 |
 | 重复取消不改终态 | 终态构建上的取消请求幂等忽略，返回说明，不写库 |
 | 逐步状态与日志 | `GET /builds/{id}` 全量状态；`GET /builds/{id}/steps/{sid}/logs`（支持 `?tail=N`） |
+| 私有依赖令牌仅本次构建、步骤经 `PIPELINE_SECRET` 读取 | `POST /builds` 可选 `secret` 字段（8～128 个可打印 ASCII），仅注入该次构建各步骤进程环境 |
+| 密钥不入库、不出现在构建查询/日志 | 只保存在调度任务内存；SQLite 无该列；runner 行与命令输出在落盘前遮盖 |
+| 输出任意分段/取消残留都不泄漏原值 | 流式遮盖器跨块识别密钥，尾部候选有界；截断时丢弃不完整前缀 |
+| 大量输出不堵塞、内存有界 | 子进程输出走管道，逐块读取→遮盖→落盘；常驻缓冲仅密钥长度量级 |
 
 步骤状态机：`pending → running → cleaning_up → succeeded|failed|cancelled|interrupted`，
 失败后代为 `skipped`。构建终态：全部成功 `succeeded`；有失败 `failed`；
@@ -54,6 +59,7 @@ PIPELINE_DATA_DIR=./data .venv/bin/python -m uvicorn app.main:app --host 0.0.0.0
 - `failure_build.json` — 编译失败、后代跳过、独立分支继续
 - `slow_child_build.json` — 主命令退出 0 但派生 `sleep 300` 慢子进程，验证清理与判失败
 - `timeout_build.json` — 2s 超时终止睡眠 60s 的进程组
+- `secret_build.json` — 携带 `secret`，步骤经 `PIPELINE_SECRET` 读取，故意回显以验证日志遮盖
 
 一键演示（API 已启动时）：
 
@@ -71,6 +77,36 @@ curl -s localhost:8000/builds/1
 curl -s localhost:8000/builds/1/steps/compile/logs
 curl -s -X POST localhost:8000/builds/1/cancel
 ```
+
+## 构建密钥（`PIPELINE_SECRET`）
+
+提交构建时可附带一个**仅本次构建使用**的私有依赖令牌：
+
+```bash
+curl -s -X POST localhost:8000/builds \
+  -H 'Content-Type: application/json' \
+  -d '{
+        "name": "private-dep-build",
+        "secret": "fw_dep_tok_9f3c1a2b7e",
+        "steps": [
+          {"id": "fetch", "command": "curl -H \"Authorization: Bearer $PIPELINE_SECRET\" https://internal/dep.tgz -o dep.tgz",
+           "depends_on": [], "timeout_seconds": 60}
+        ]
+      }'
+```
+
+语义与保证：
+
+- `secret` 必须是 **8～128 个可打印 ASCII 字符**（0x20–0x7E），否则 422；错误响应不回显原值。
+- 每个步骤进程的环境变量里都能读到 `PIPELINE_SECRET`；其余进程环境不变。
+- 密钥**只存在于调度进程内存**与步骤进程环境：SQLite 无该字段，构建查询、步骤详情、日志接口均不含原值。
+- 命令的 stdout/stderr 在落盘前**流式遮盖**：跨写入块被切开的密钥也能识别；取消/超时截断时，
+  不完整的密钥前缀会被丢弃而不是写盘。遮盖标记为 `[REDACTED]`。
+- 大量输出走管道逐块消费，读取侧常驻内存仅与密钥长度相关，不会因管道写满卡住步骤、
+  也不会把全部输出堆在内存里。
+- 步骤终态在**进程组清空 + 输出读到 EOF + 遮盖结果落盘**之后才确认；无密钥构建完全沿用原行为
+  （命令输出直接重定向到日志文件）。
+- 密钥不随重启保留：API 重启后旧构建按原逻辑标记 `interrupted`，也不会再次启动步骤。
 
 ## API 一览
 
@@ -104,9 +140,12 @@ curl -s -X POST localhost:8000/builds/1/cancel
 ```
 
 - `tests/test_validation.py`：DAG 校验、12 步上限、超时正数、进程身份识别。
+- `tests/test_redact.py`：遮盖器跨块边界、UTF-8 安全、内存有界、截断不泄漏。
 - `tests/test_integration.py`：以真实 uvicorn 子进程端到端验证成功、失败跳过、
   慢子进程清理判失败、超时、并行上限 2、整次取消、重复取消幂等、慢清理不占
-  另一名额、重启恢复（含不误杀后来构建）、错误请求与文档接口。
+  另一名额、重启恢复（含不误杀后来构建）、错误请求与文档接口；
+  以及密钥链路：注入/不落库/查询与日志遮盖、逐字符分段、超时/取消截断、
+  8MB 大量输出不阻塞、命令内嵌密钥的纵深防御与请求校验。
 
 ## 配置（环境变量）
 
@@ -118,3 +157,5 @@ curl -s -X POST localhost:8000/builds/1/cancel
 | `PIPELINE_TIMEOUT_CAP_SECONDS` | `86400` | 单步超时上限 |
 | `PIPELINE_TERM_GRACE_SECONDS` | `5` | SIGTERM 宽限 |
 | `PIPELINE_KILL_GRACE_SECONDS` | `60` | SIGKILL 后硬等上限 |
+| `PIPELINE_OUTPUT_CHUNK_SIZE` | `65536` | 有密钥构建的输出分块读取字节数 |
+| `PIPELINE_OUTPUT_DRAIN_GRACE_SECONDS` | `10` | 进程组清空后等待输出排空的硬上限 |

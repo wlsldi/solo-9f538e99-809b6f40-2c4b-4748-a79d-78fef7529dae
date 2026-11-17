@@ -94,11 +94,16 @@ async def terminate_process_group(
     term_grace: Optional[float] = None,
     kill_grace: Optional[float] = None,
     poll_interval: Optional[float] = None,
+    wait_exit: bool = True,
 ) -> bool:
     """排空整个进程组。返回 True 表示已清空，False 表示超过硬等上限仍有残留。
 
     无论调用方是超时、取消还是正常退出后的兜底清理，都走同一条路径，
     保证"组里还有成员就不返回成功"。
+
+    ``wait_exit=False`` 用于输出走管道的场景：此时不能直接 ``proc.wait()``，
+    因为 asyncio 的 wait 还会等管道关闭，若有进程逃逸出组仍持有管道就会永久挂起。
+    该模式下改为有界地轮询退出码。
     """
     import asyncio
 
@@ -106,12 +111,24 @@ async def terminate_process_group(
     kill_grace = config.KILL_GRACE_SECONDS if kill_grace is None else kill_grace
     poll_interval = config.PROC_POLL_INTERVAL if poll_interval is None else poll_interval
 
+    async def _reap_exit_code() -> None:
+        if proc is None or proc.returncode is not None:  # type: ignore[attr-defined]
+            return
+        if wait_exit:
+            await proc.wait()  # type: ignore[attr-defined]
+            return
+        # 有界等待：主进程已退出时 SIGCHLD 回调会很快写入 returncode
+        deadline = asyncio.get_running_loop().time() + 1.0
+        while asyncio.get_running_loop().time() < deadline:
+            if proc.returncode is not None:  # type: ignore[attr-defined]
+                return
+            await asyncio.sleep(poll_interval)
+
     # 先确认是否真的有残留（正常退出且无慢子进程时直接回收直接子进程即可）
     await asyncio.sleep(0)
     leftovers = await asyncio.to_thread(list_pgid_members, pgid)
     if not leftovers:
-        if proc is not None and proc.returncode is None:  # type: ignore[attr-defined]
-            await proc.wait()  # type: ignore[attr-defined]
+        await _reap_exit_code()
         return True
 
     log_lines.append(
@@ -145,20 +162,35 @@ async def terminate_process_group(
             return False
 
     # 组已排空：回收直接子进程（可能已被 init 回收，ProcessLookupError 可忽略）
-    if proc is not None and proc.returncode is None:  # type: ignore[attr-defined]
-        try:
-            await proc.wait()  # type: ignore[attr-defined]
-        except ProcessLookupError:
-            pass
+    try:
+        await _reap_exit_code()
+    except ProcessLookupError:
+        pass
     log_lines.append(f"[runner] 进程组 {pgid} 已清空")
     return True
 
 
 async def spawn(
-    command: str, workdir: Path, env: dict[str, str], stdout, stderr
+    command: str,
+    workdir: Path,
+    env: dict[str, str],
+    stdout,
+    stderr,
+    *,
+    capture: bool = False,
 ) -> tuple["object", int, int, int]:
-    """以独立会话/进程组启动命令，返回 (proc, pid, pgid, starttime)。"""
+    """以独立会话/进程组启动命令，返回 (proc, pid, pgid, starttime)。
+
+    ``capture=True`` 时标准输出/错误走管道（stdout/stderr 参数被忽略），
+    由调用方持续读取并遮盖；否则沿用直接重定向到文件的原行为。
+    """
     import asyncio
+
+    if capture:
+        # 与无密钥时 stdout/stderr 共用同一个文件描述符保持一致：
+        # 合并为单一管道，既避免两流交错，也避免密钥被拆到两流后重新拼接
+        stdout = asyncio.subprocess.PIPE
+        stderr = asyncio.subprocess.STDOUT
 
     proc = await asyncio.create_subprocess_exec(
         "/bin/sh",

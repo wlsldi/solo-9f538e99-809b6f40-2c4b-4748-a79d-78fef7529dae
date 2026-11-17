@@ -6,7 +6,9 @@ import contextlib
 import json
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 from . import __version__, config
 from .db import Database
@@ -67,9 +69,29 @@ app = FastAPI(
         "接收最多 12 步的 JSON DAG，在挂载工作目录中执行真实命令；"
         "全局最多两步并行，依赖全成功才启动，失败后代跳过，"
         "超时/取消终止整个进程组，支持逐步状态与日志查询。"
+        "可选附带仅本次构建使用的 secret，通过 PIPELINE_SECRET 注入步骤，"
+        "不落库且在日志中遮盖。"
     ),
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """默认 422 会回显非法输入值；secret 字段绝不能出现在响应里。
+
+    统一去掉 input/url 等可能携带原值的字段，并对 secret 位置给通用说明。
+    """
+    errors = []
+    for raw in exc.errors():
+        err = {k: v for k, v in raw.items() if k not in ("input", "url")}
+        # ctx 里可能有异常对象；其字符串化无法保证不含原值，整体略去
+        err.pop("ctx", None)
+        loc = err.get("loc") or ()
+        if "secret" in loc:
+            err["msg"] = "secret 必须是 8～128 个可打印 ASCII 字符"
+        errors.append(err)
+    return JSONResponse(status_code=422, content={"detail": errors})
 
 
 @app.get("/health")

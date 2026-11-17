@@ -34,6 +34,15 @@ SCHEDULER_TICK = _env_float("PIPELINE_SCHEDULER_TICK", "0.2")
 # 日志接口单次最多返回字节数
 LOG_MAX_BYTES = int(os.environ.get("PIPELINE_LOG_MAX_BYTES", str(1024 * 1024)))
 
+# 单次构建密钥：仅存在于内存，长度与字符集在此收口
+SECRET_MIN_LENGTH = 8
+SECRET_MAX_LENGTH = 128
+
+# 有密钥构建的输出采集：分块读取并即遮盖后落盘，缓冲区有界
+OUTPUT_CHUNK_SIZE = int(os.environ.get("PIPELINE_OUTPUT_CHUNK_SIZE", str(64 * 1024)))
+# 进程组清理后等待输出管道排空的硬上限（防止逃逸出组的进程一直持有管道）
+OUTPUT_DRAIN_GRACE_SECONDS = _env_float("PIPELINE_OUTPUT_DRAIN_GRACE_SECONDS", "10")
+
 
 def ensure_dirs() -> None:
     for path in (DATA_DIR, WORKDIR_ROOT, LOG_ROOT):
